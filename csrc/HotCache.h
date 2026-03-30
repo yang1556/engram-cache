@@ -1,6 +1,6 @@
 // ============================================================
-// HotCache: GPU 侧静态行缓存（bitmap + 开放寻址 hash table）
-// 支持 miss 率监控 + 按需重建
+// HotCache: GPU 侧静态行缓存
+// bitmap + 开放寻址 hash table 均在 GPU 上，支持 GPU 侧分类
 // ============================================================
 #pragma once
 
@@ -19,64 +19,26 @@ void launch_hot_gather(const void* src, const int32_t* local_idx,
                        const int64_t* dst_off, size_t count,
                        size_t row_bytes, void* output, cudaStream_t stream);
 
+void launch_classify_and_gather(
+    const int64_t* ids, size_t count,
+    const uint64_t* bitmap, size_t bitmap_size,
+    const int64_t* ht_keys, const int32_t* ht_vals, size_t ht_mask,
+    const uint8_t* hot_data, size_t row_bytes,
+    uint8_t* output,
+    int32_t* cold_flags, int32_t* cold_count,
+    cudaStream_t stream);
+
 }  // namespace engram
-
-// 开放寻址 hash table：全局行号 → cache slot
-class HotRemap {
-public:
-    void build(const int64_t* keys, size_t n) {
-        if (n == 0) { capacity_ = 0; mask_ = 0; return; }
-
-        capacity_ = 1;
-        while (capacity_ < n * 2) capacity_ <<= 1;
-        mask_ = capacity_ - 1;
-
-        keys_.assign(capacity_, kEmpty);
-        vals_.assign(capacity_, -1);
-
-        for (size_t i = 0; i < n; ++i) {
-            size_t slot = hash(keys[i]) & mask_;
-            while (keys_[slot] != kEmpty)
-                slot = (slot + 1) & mask_;
-            keys_[slot] = keys[i];
-            vals_[slot] = static_cast<int32_t>(i);
-        }
-    }
-
-    int32_t lookup(int64_t key) const {
-        if (capacity_ == 0) return -1;
-        size_t slot = hash(key) & mask_;
-        while (true) {
-            if (keys_[slot] == key) return vals_[slot];
-            if (keys_[slot] == kEmpty) return -1;
-            slot = (slot + 1) & mask_;
-        }
-    }
-
-    void clear() { keys_.clear(); vals_.clear(); capacity_ = 0; mask_ = 0; }
-    size_t size() const { return capacity_; }
-
-private:
-    static constexpr int64_t kEmpty = -1;
-
-    static size_t hash(int64_t key) {
-        return static_cast<size_t>(static_cast<uint64_t>(key) * 0x9E3779B97F4A7C15ULL);
-    }
-
-    std::vector<int64_t> keys_;
-    std::vector<int32_t> vals_;
-    size_t capacity_ = 0;
-    size_t mask_ = 0;
-};
 
 class HotCache {
 public:
     HotCache() = default;
     ~HotCache() { release(); }
 
+    HotCache(const HotCache&) = delete;
+    HotCache& operator=(const HotCache&) = delete;
+
     // 初始化并加载热点行
-    // hot_row_ids: 全局行号数组（离线统计的 top-K 高频行）
-    // table: embedding 表，用于读取数据
     bool init(size_t num_hot, size_t row_bytes,
               const int64_t* hot_row_ids, const EmbeddingTable& table,
               int device_id) {
@@ -88,23 +50,45 @@ public:
         row_bytes_ = row_bytes;
         cudaSetDevice(device_id_);
 
-        // ① 构建 bitmap：快速预筛（L3 cache 友好）
+        // ① 构建 bitmap (CPU 侧)
         int64_t max_id = 0;
         for (size_t i = 0; i < num_hot; ++i)
             max_id = std::max(max_id, hot_row_ids[i]);
-        size_t bitmap_size = (static_cast<size_t>(max_id) >> 6) + 1;
-        bitmap_.assign(bitmap_size, 0);
+        bitmap_size_ = (static_cast<size_t>(max_id) >> 6) + 1;
+        std::vector<uint64_t> bitmap_cpu(bitmap_size_, 0);
         for (size_t i = 0; i < num_hot; ++i)
-            bitmap_[hot_row_ids[i] >> 6] |= (1ULL << (hot_row_ids[i] & 63));
+            bitmap_cpu[hot_row_ids[i] >> 6] |= (1ULL << (hot_row_ids[i] & 63));
 
-        // ② 构建开放寻址 hash table
-        remap_.build(hot_row_ids, num_hot);
+        // ② 构建开放寻址 hash table (CPU 侧)
+        ht_capacity_ = 1;
+        while (ht_capacity_ < num_hot * 2) ht_capacity_ <<= 1;
+        ht_mask_ = ht_capacity_ - 1;
 
-        // ③ 分配 GPU 显存
+        std::vector<int64_t> ht_keys_cpu(ht_capacity_, kEmpty);
+        std::vector<int32_t> ht_vals_cpu(ht_capacity_, -1);
+
+        for (size_t i = 0; i < num_hot; ++i) {
+            size_t slot = fib_hash(hot_row_ids[i]) & ht_mask_;
+            while (ht_keys_cpu[slot] != kEmpty)
+                slot = (slot + 1) & ht_mask_;
+            ht_keys_cpu[slot] = hot_row_ids[i];
+            ht_vals_cpu[slot] = static_cast<int32_t>(i);
+        }
+
+        // ③ 分配 GPU 显存并上传 bitmap + hash table
+        if (cudaMalloc(&d_bitmap_, bitmap_size_ * sizeof(uint64_t)) != cudaSuccess) { release(); return false; }
+        if (cudaMalloc(&d_ht_keys_, ht_capacity_ * sizeof(int64_t)) != cudaSuccess) { release(); return false; }
+        if (cudaMalloc(&d_ht_vals_, ht_capacity_ * sizeof(int32_t)) != cudaSuccess) { release(); return false; }
+
+        cudaMemcpy(d_bitmap_, bitmap_cpu.data(), bitmap_size_ * sizeof(uint64_t), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_ht_keys_, ht_keys_cpu.data(), ht_capacity_ * sizeof(int64_t), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_ht_vals_, ht_vals_cpu.data(), ht_capacity_ * sizeof(int32_t), cudaMemcpyHostToDevice);
+
+        // ④ 分配 GPU 显存存放 hot 行数据
         size_t total = num_hot * row_bytes;
         if (cudaMalloc(&gpu_data_, total) != cudaSuccess) { release(); return false; }
 
-        // ④ 从 PagedTable 聚合到 pinned buffer → 一次性上传到 GPU
+        // ⑤ 从 EmbeddingTable 聚合到 pinned buffer → 一次性上传
         void* pinned = nullptr;
         cudaMallocHost(&pinned, total);
         if (pinned) {
@@ -123,38 +107,34 @@ public:
             }
         }
 
-        // ⑤ 重置统计计数器
+        // ⑥ 分配 cold_flags + cold_count GPU 缓冲
+        // 延迟分配，在 classify_gather 时按需分配
+
+        // ⑦ 重置统计
         total_lookups_.store(0, std::memory_order_relaxed);
-        total_misses_.store(0, std::memory_order_relaxed);
+        total_hits_.store(0, std::memory_order_relaxed);
 
         return true;
     }
 
-    // 两层查找：bitmap 预筛 → hash table 精确查找
-    int32_t lookup(int64_t row) {
-        total_lookups_.fetch_add(1, std::memory_order_relaxed);
-
-        if (row < 0) return -1;
-        size_t idx = static_cast<size_t>(row) >> 6;
-        if (idx >= bitmap_.size()) {
-            total_misses_.fetch_add(1, std::memory_order_relaxed);
-            return -1;
-        }
-
-        // 第一层：bitmap（几 MB，大部分在 L3 cache）
-        if (!((bitmap_[idx] >> (row & 63)) & 1)) {
-            total_misses_.fetch_add(1, std::memory_order_relaxed);
-            return -1;
-        }
-
-        // 第二层：hash table（只有 hot 请求走到这里）
-        int32_t slot = remap_.lookup(row);
-        if (slot < 0)
-            total_misses_.fetch_add(1, std::memory_order_relaxed);
-        return slot;
+    // GPU 侧分类 + hot gather，返回 cold 数量
+    // ids: GPU 上的全局行号, output: GPU 输出
+    // cold_flags: GPU 上的标记数组 (调用方分配)
+    // cold_count: GPU 上的 atomic 计数器 (调用方分配并清零)
+    void classify_gather(const int64_t* d_ids, size_t count,
+                         uint8_t* output,
+                         int32_t* d_cold_flags, int32_t* d_cold_count,
+                         cudaStream_t stream) {
+        if (count == 0 || !gpu_data_) return;
+        engram::launch_classify_and_gather(
+            d_ids, count,
+            d_bitmap_, bitmap_size_,
+            d_ht_keys_, d_ht_vals_, ht_mask_,
+            static_cast<const uint8_t*>(gpu_data_), row_bytes_,
+            output, d_cold_flags, d_cold_count, stream);
     }
 
-    // GPU scatter gather
+    // 旧接口：GPU scatter gather (仍保留给 cold scatter 复用)
     void gather(const int32_t* d_local_idx, const int64_t* d_dst_off,
                 size_t count, void* gpu_output, cudaStream_t stream) {
         if (count > 0 && gpu_data_)
@@ -162,12 +142,17 @@ public:
                               count, row_bytes_, gpu_output, stream);
     }
 
-    // miss 率监控
+    // 统计 (由 engine 在 classify_gather 后更新)
+    void add_stats(size_t lookups, size_t hits) {
+        total_lookups_.fetch_add(lookups, std::memory_order_relaxed);
+        total_hits_.fetch_add(hits, std::memory_order_relaxed);
+    }
+
     float miss_rate() const {
         size_t total = total_lookups_.load(std::memory_order_relaxed);
         if (total == 0) return 0.0f;
-        return static_cast<float>(total_misses_.load(std::memory_order_relaxed))
-               / static_cast<float>(total);
+        size_t hits = total_hits_.load(std::memory_order_relaxed);
+        return static_cast<float>(total - hits) / static_cast<float>(total);
     }
 
     bool should_rebuild(float threshold = 0.15f) const {
@@ -177,37 +162,47 @@ public:
 
     void reset_stats() {
         total_lookups_.store(0, std::memory_order_relaxed);
-        total_misses_.store(0, std::memory_order_relaxed);
+        total_hits_.store(0, std::memory_order_relaxed);
     }
 
     bool valid() const { return gpu_data_ != nullptr; }
     size_t num_hot() const { return num_hot_; }
 
 private:
+    static constexpr int64_t kEmpty = -1;
+
+    static size_t fib_hash(int64_t key) {
+        return static_cast<size_t>(static_cast<uint64_t>(key) * 0x9E3779B97F4A7C15ULL);
+    }
+
     void release() {
-        if (gpu_data_) {
-            cudaSetDevice(device_id_);
-            cudaFree(gpu_data_);
-            gpu_data_ = nullptr;
-        }
-        bitmap_.clear();
-        remap_.clear();
+        if (gpu_data_)   { cudaSetDevice(device_id_); cudaFree(gpu_data_);   gpu_data_ = nullptr; }
+        if (d_bitmap_)   { cudaFree(d_bitmap_);   d_bitmap_ = nullptr; }
+        if (d_ht_keys_)  { cudaFree(d_ht_keys_);  d_ht_keys_ = nullptr; }
+        if (d_ht_vals_)  { cudaFree(d_ht_vals_);  d_ht_vals_ = nullptr; }
         num_hot_ = 0;
+        bitmap_size_ = 0;
+        ht_capacity_ = 0;
+        ht_mask_ = 0;
         total_lookups_.store(0, std::memory_order_relaxed);
-        total_misses_.store(0, std::memory_order_relaxed);
+        total_hits_.store(0, std::memory_order_relaxed);
     }
 
     // GPU 显存
-    void* gpu_data_ = nullptr;
+    void* gpu_data_ = nullptr;          // hot 行数据
+    uint64_t* d_bitmap_ = nullptr;      // bitmap
+    int64_t* d_ht_keys_ = nullptr;      // hash table keys
+    int32_t* d_ht_vals_ = nullptr;      // hash table values
     size_t num_hot_ = 0;
     size_t row_bytes_ = 0;
     int device_id_ = 0;
 
-    // 两层查找
-    std::vector<uint64_t> bitmap_;   // 快速预筛
-    HotRemap remap_;                 // 精确查找
+    // hash table 参数
+    size_t bitmap_size_ = 0;
+    size_t ht_capacity_ = 0;
+    size_t ht_mask_ = 0;
 
     // miss 率统计
     std::atomic<size_t> total_lookups_{0};
-    std::atomic<size_t> total_misses_{0};
+    std::atomic<size_t> total_hits_{0};
 };
