@@ -25,7 +25,8 @@ void launch_classify_and_gather(
     const int64_t* ht_keys, const int32_t* ht_vals, size_t ht_mask,
     const uint8_t* hot_data, size_t row_bytes,
     uint8_t* output,
-    int32_t* cold_flags, int32_t* cold_count,
+    int32_t* cold_count,
+    int64_t* cold_ids_out, int64_t* cold_byte_off_out,
     cudaStream_t stream);
 
 }  // namespace engram
@@ -123,7 +124,9 @@ public:
     // cold_count: GPU 上的 atomic 计数器 (调用方分配并清零)
     void classify_gather(const int64_t* d_ids, size_t count,
                          uint8_t* output,
-                         int32_t* d_cold_flags, int32_t* d_cold_count,
+                         int32_t* d_cold_count,
+                         int64_t* d_cold_ids_out,
+                         int64_t* d_cold_byte_off_out,
                          cudaStream_t stream) {
         if (count == 0 || !gpu_data_) return;
         engram::launch_classify_and_gather(
@@ -131,7 +134,8 @@ public:
             d_bitmap_, bitmap_size_,
             d_ht_keys_, d_ht_vals_, ht_mask_,
             static_cast<const uint8_t*>(gpu_data_), row_bytes_,
-            output, d_cold_flags, d_cold_count, stream);
+            output, d_cold_count,
+            d_cold_ids_out, d_cold_byte_off_out, stream);
     }
 
     // 旧接口：GPU scatter gather (仍保留给 cold scatter 复用)

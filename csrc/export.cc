@@ -14,7 +14,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
              py::arg("num_rows_per_layer"),
              py::arg("row_dim") = 64,
              py::arg("num_heads") = 16,
-             py::arg("num_threads") = 4,
+             py::arg("num_threads") = 8,
              py::arg("device_id") = 0,
              py::arg("use_huge_pages") = false,
              py::arg("pinned_buf_mb") = 16,

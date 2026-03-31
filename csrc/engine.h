@@ -155,44 +155,38 @@ private:
             // ====== GPU 侧分类 + hot gather ======
             ensure_classify_buf(total);
 
-            // 上传 ids 到 GPU
             cudaMemcpyAsync(d_ids_, ids, total * sizeof(int64_t),
                             cudaMemcpyHostToDevice, stream);
 
             // 清零 cold_count
             cudaMemsetAsync(d_cold_count_, 0, sizeof(int32_t), stream);
 
-            // GPU kernel: 分类 + hot gather (hot 行直接写到 gpu_out)
+            // GPU kernel: 分类 + hot gather + compact cold 输出
             hot_cache_.classify_gather(
                 d_ids_, total,
                 static_cast<uint8_t*>(gpu_out),
-                d_cold_flags_, d_cold_count_, stream);
+                d_cold_count_, d_cold_ids_out_, d_cold_byte_off_out_,
+                stream);
 
-            // 下载 cold_flags 和 cold_count 到 CPU
-            cold_flags_cpu_.resize(total);
+            // 只下载 cold_count (4 bytes)
             int32_t cold_count = 0;
-            cudaMemcpyAsync(cold_flags_cpu_.data(), d_cold_flags_,
-                            total * sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
             cudaMemcpyAsync(&cold_count, d_cold_count_,
                             sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
-            cudaStreamSynchronize(stream);  // 等 flags 回来
+            cudaStreamSynchronize(stream);
 
             // 更新统计
             hot_cache_.add_stats(total, total - cold_count);
 
             if (cold_count == 0) return;  // 全部 hot，完成
 
-            // 收集 cold 行的 id 和输出偏移
-            cold_ids_.clear();
-            cold_off_.clear();
-            cold_ids_.reserve(cold_count);
-            cold_off_.reserve(cold_count);
-            for (int64_t i = 0; i < total; ++i) {
-                if (cold_flags_cpu_[i]) {
-                    cold_ids_.push_back(ids[i]);
-                    cold_off_.push_back(static_cast<size_t>(i) * row_bytes_);
-                }
-            }
+            // 下载紧凑的 cold_ids 和 cold_byte_offsets (仅 cold_count 条)
+            cold_ids_.resize(cold_count);
+            cold_off_.resize(cold_count);
+            cudaMemcpyAsync(cold_ids_.data(), d_cold_ids_out_,
+                            cold_count * sizeof(int64_t), cudaMemcpyDeviceToHost, stream);
+            cudaMemcpyAsync(cold_off_.data(), d_cold_byte_off_out_,
+                            cold_count * sizeof(int64_t), cudaMemcpyDeviceToHost, stream);
+            cudaStreamSynchronize(stream);
 
             // cold 路径：CPU gather → pinned → DMA + scatter
             do_cold_gather(gpu_out, stream, /*all_cold=*/false);
@@ -203,7 +197,7 @@ private:
             cold_off_.resize(total);
             for (int64_t i = 0; i < total; ++i) {
                 cold_ids_[i] = ids[i];
-                cold_off_[i] = static_cast<size_t>(i) * row_bytes_;
+                cold_off_[i] = static_cast<int64_t>(i) * static_cast<int64_t>(row_bytes_);
             }
             do_cold_gather(gpu_out, stream, /*all_cold=*/true);
         }
@@ -243,7 +237,7 @@ private:
             auto* buf = static_cast<uint8_t*>(transfer_.buffer());
 
             // CPU 多线程 gather 当前 chunk → pinned buffer
-            pool_->parallel_for(count, 64, [&](size_t b, size_t e) {
+            pool_->parallel_for(count, 128, [&](size_t b, size_t e) {
                 for (size_t i = b; i < e; ++i) {
                     auto* src = table_.row_ptr(
                         static_cast<size_t>(cold_ids_[begin + i]));
@@ -267,10 +261,7 @@ private:
                 cudaMemcpyAsync(d_cold_local_idx_, cold_local_seq_.data(),
                                 count * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
 
-                cold_off_i64_.resize(count);
-                for (size_t i = 0; i < count; ++i)
-                    cold_off_i64_[i] = static_cast<int64_t>(cold_off_[begin + i]);
-                cudaMemcpyAsync(d_cold_dst_off_, cold_off_i64_.data(),
+                cudaMemcpyAsync(d_cold_dst_off_, cold_off_.data() + begin,
                                 count * sizeof(int64_t), cudaMemcpyHostToDevice, stream);
 
                 launch_hot_gather(d_cold_staging_, d_cold_local_idx_, d_cold_dst_off_,
@@ -285,15 +276,17 @@ private:
         free_classify_buf();
         cudaSetDevice(device_id_);
         cudaMalloc(&d_ids_, n * sizeof(int64_t));
-        cudaMalloc(&d_cold_flags_, n * sizeof(int32_t));
         cudaMalloc(&d_cold_count_, sizeof(int32_t));
+        cudaMalloc(&d_cold_ids_out_, n * sizeof(int64_t));
+        cudaMalloc(&d_cold_byte_off_out_, n * sizeof(int64_t));
         classify_cap_ = n;
     }
     void free_classify_buf() {
         cudaSetDevice(device_id_);
-        if (d_ids_)        { cudaFree(d_ids_);        d_ids_ = nullptr; }
-        if (d_cold_flags_) { cudaFree(d_cold_flags_); d_cold_flags_ = nullptr; }
-        if (d_cold_count_) { cudaFree(d_cold_count_); d_cold_count_ = nullptr; }
+        if (d_ids_)              { cudaFree(d_ids_);              d_ids_ = nullptr; }
+        if (d_cold_count_)       { cudaFree(d_cold_count_);       d_cold_count_ = nullptr; }
+        if (d_cold_ids_out_)     { cudaFree(d_cold_ids_out_);     d_cold_ids_out_ = nullptr; }
+        if (d_cold_byte_off_out_){ cudaFree(d_cold_byte_off_out_);d_cold_byte_off_out_ = nullptr; }
         classify_cap_ = 0;
     }
 
@@ -337,14 +330,14 @@ private:
 
     // GPU 分类缓冲 (reused)
     int64_t* d_ids_ = nullptr;
-    int32_t* d_cold_flags_ = nullptr;
     int32_t* d_cold_count_ = nullptr;
+    int64_t* d_cold_ids_out_ = nullptr;
+    int64_t* d_cold_byte_off_out_ = nullptr;
     size_t classify_cap_ = 0;
-    std::vector<int32_t> cold_flags_cpu_;
 
     // cold 路径 (reused)
     std::vector<int64_t> cold_ids_;
-    std::vector<size_t> cold_off_;
+    std::vector<int64_t> cold_off_;
 
     // cold scatter scratch (reused, 混合模式)
     void* d_cold_staging_ = nullptr;
@@ -352,7 +345,6 @@ private:
     int64_t* d_cold_dst_off_ = nullptr;
     size_t cold_scatter_cap_ = 0;
     std::vector<int32_t> cold_local_seq_;
-    std::vector<int64_t> cold_off_i64_;
 };
 
 }  // namespace engram

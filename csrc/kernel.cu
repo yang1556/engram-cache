@@ -63,8 +63,9 @@ __global__ void classify_and_gather_kernel(
     const uint8_t* __restrict__ hot_data,   // GPU hot cache data
     size_t row_bytes,
     uint8_t* __restrict__ output,           // final output
-    int32_t* __restrict__ cold_flags,       // per-entry: 0=hot done, 1=cold
-    int32_t* __restrict__ cold_count        // atomic counter for cold entries
+    int32_t* __restrict__ cold_count,       // atomic counter for cold entries
+    int64_t* __restrict__ cold_ids_out,     // compact cold row ids
+    int64_t* __restrict__ cold_byte_off_out // compact cold byte offsets in output
 ) {
     size_t tid = blockIdx.x * blockDim.x + threadIdx.x;
     if (tid >= count) return;
@@ -91,7 +92,6 @@ __global__ void classify_and_gather_kernel(
                     #pragma unroll
                     for (size_t i = 0; i < n4; ++i)
                         d[i] = s[i];
-                    cold_flags[tid] = 0;
                     return;
                 }
                 if (k == -1) break;  // empty slot
@@ -100,9 +100,10 @@ __global__ void classify_and_gather_kernel(
         }
     }
 
-    // miss
-    cold_flags[tid] = 1;
-    atomicAdd(cold_count, 1);
+    // miss: compact output via atomic index
+    int32_t idx = atomicAdd(cold_count, 1);
+    cold_ids_out[idx] = row;
+    cold_byte_off_out[idx] = static_cast<int64_t>(tid) * static_cast<int64_t>(row_bytes);
 }
 
 void launch_classify_and_gather(
@@ -111,7 +112,8 @@ void launch_classify_and_gather(
     const int64_t* ht_keys, const int32_t* ht_vals, size_t ht_mask,
     const uint8_t* hot_data, size_t row_bytes,
     uint8_t* output,
-    int32_t* cold_flags, int32_t* cold_count,
+    int32_t* cold_count,
+    int64_t* cold_ids_out, int64_t* cold_byte_off_out,
     cudaStream_t stream)
 {
     if (count == 0) return;
@@ -121,7 +123,7 @@ void launch_classify_and_gather(
         ids, count, bitmap, bitmap_size,
         ht_keys, ht_vals, ht_mask,
         hot_data, row_bytes, output,
-        cold_flags, cold_count);
+        cold_count, cold_ids_out, cold_byte_off_out);
 }
 
 }  // namespace engram
