@@ -22,7 +22,7 @@ class EngramEmbeddingEngine:
         num_rows_per_layer: int,
         row_dim: int = 64,
         num_heads: int = 16,
-        num_threads: int = 4,
+        num_threads: int = 8,
         device_id: int = 0,
         use_huge_pages: bool = False,
         pinned_buf_mb: int = 16,

@@ -106,15 +106,10 @@ public:
         int64_t total = num_tokens * num_heads_;
         auto* ids = hash_ids.data_ptr<int64_t>();
 
-        // 加 offset 转全局行号
-        offset_ids_.resize(total);
-        for (int64_t i = 0; i < total; ++i)
-            offset_ids_[i] = ids[i] + offset;
-
         auto opts = torch::TensorOptions().dtype(dtype_).device(torch::kCUDA, device_id_);
         torch::Tensor output = torch::empty({num_tokens, num_heads_, row_dim_}, opts);
 
-        do_gather(offset_ids_.data(), total, output.data_ptr());
+        do_gather(ids, total, offset, output.data_ptr());
         return output;
     }
 
@@ -130,11 +125,7 @@ public:
         int64_t total = hash_ids.numel();
         auto* ids = hash_ids.data_ptr<int64_t>();
 
-        offset_ids_.resize(total);
-        for (int64_t i = 0; i < total; ++i)
-            offset_ids_[i] = ids[i] + offset;
-
-        do_gather(offset_ids_.data(), total, gpu_output.data_ptr());
+        do_gather(ids, total, offset, gpu_output.data_ptr());
     }
 
     void wait() { transfer_.sync(); }
@@ -147,7 +138,7 @@ public:
     }
 
 private:
-    void do_gather(const int64_t* ids, int64_t total, void* gpu_out) {
+    void do_gather(const int64_t* ids, int64_t total, int64_t layer_offset, void* gpu_out) {
         bool has_hot = hot_cache_.valid();
         cudaStream_t stream = transfer_.stream();
 
@@ -155,6 +146,7 @@ private:
             // ====== GPU 侧分类 + hot gather ======
             ensure_classify_buf(total);
 
+            // 上传原始 local ids，kernel 内部加 offset
             cudaMemcpyAsync(d_ids_, ids, total * sizeof(int64_t),
                             cudaMemcpyHostToDevice, stream);
 
@@ -163,7 +155,7 @@ private:
 
             // GPU kernel: 分类 + hot gather + compact cold 输出
             hot_cache_.classify_gather(
-                d_ids_, total,
+                d_ids_, total, layer_offset,
                 static_cast<uint8_t*>(gpu_out),
                 d_cold_count_, d_cold_ids_out_, d_cold_byte_off_out_,
                 stream);
@@ -179,12 +171,10 @@ private:
 
             if (cold_count == 0) return;  // 全部 hot，完成
 
-            // 下载紧凑的 cold_ids 和 cold_byte_offsets (仅 cold_count 条)
+            // 只下载紧凑的 cold_ids (仅 cold_count 条)
+            // cold_byte_offsets 留在 GPU，scatter 直接用 d_cold_byte_off_out_
             cold_ids_.resize(cold_count);
-            cold_off_.resize(cold_count);
             cudaMemcpyAsync(cold_ids_.data(), d_cold_ids_out_,
-                            cold_count * sizeof(int64_t), cudaMemcpyDeviceToHost, stream);
-            cudaMemcpyAsync(cold_off_.data(), d_cold_byte_off_out_,
                             cold_count * sizeof(int64_t), cudaMemcpyDeviceToHost, stream);
             cudaStreamSynchronize(stream);
 
@@ -194,11 +184,8 @@ private:
         } else {
             // ====== 无 hot cache，全部走 cold ======
             cold_ids_.resize(total);
-            cold_off_.resize(total);
-            for (int64_t i = 0; i < total; ++i) {
-                cold_ids_[i] = ids[i];
-                cold_off_[i] = static_cast<int64_t>(i) * static_cast<int64_t>(row_bytes_);
-            }
+            for (int64_t i = 0; i < total; ++i)
+                cold_ids_[i] = ids[i] + layer_offset;
             do_cold_gather(gpu_out, stream, /*all_cold=*/true);
         }
 
@@ -254,17 +241,8 @@ private:
             } else {
                 transfer_.transfer(d_cold_staging_, count * row_bytes_);
 
-                cold_local_seq_.resize(count);
-                for (size_t i = 0; i < count; ++i)
-                    cold_local_seq_[i] = static_cast<int32_t>(i);
-
-                cudaMemcpyAsync(d_cold_local_idx_, cold_local_seq_.data(),
-                                count * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
-
-                cudaMemcpyAsync(d_cold_dst_off_, cold_off_.data() + begin,
-                                count * sizeof(int64_t), cudaMemcpyHostToDevice, stream);
-
-                launch_hot_gather(d_cold_staging_, d_cold_local_idx_, d_cold_dst_off_,
+                launch_hot_gather(d_cold_staging_, nullptr,
+                                 d_cold_byte_off_out_ + begin,
                                  count, row_bytes_, gpu_out, stream);
             }
         }
@@ -293,20 +271,16 @@ private:
     // 混合模式下 cold scatter 所需的 GPU 缓冲
     void ensure_cold_scatter(size_t n) {
         size_t chunk = transfer_.buffer_size() / row_bytes_;
-        size_t need = std::min(n, chunk);  // 每批最多 chunk 条
+        size_t need = std::min(n, chunk);
         if (need <= cold_scatter_cap_) return;
         free_cold_scatter();
         cudaSetDevice(device_id_);
         cudaMalloc(&d_cold_staging_, need * row_bytes_);
-        cudaMalloc(&d_cold_local_idx_, need * sizeof(int32_t));
-        cudaMalloc(&d_cold_dst_off_, need * sizeof(int64_t));
         cold_scatter_cap_ = need;
     }
     void free_cold_scatter() {
         cudaSetDevice(device_id_);
-        if (d_cold_staging_)   { cudaFree(d_cold_staging_);   d_cold_staging_ = nullptr; }
-        if (d_cold_local_idx_) { cudaFree(d_cold_local_idx_); d_cold_local_idx_ = nullptr; }
-        if (d_cold_dst_off_)   { cudaFree(d_cold_dst_off_);   d_cold_dst_off_ = nullptr; }
+        if (d_cold_staging_) { cudaFree(d_cold_staging_); d_cold_staging_ = nullptr; }
         cold_scatter_cap_ = 0;
     }
 
@@ -325,9 +299,6 @@ private:
     std::unique_ptr<ThreadPool> pool_;
     AsyncTransfer transfer_;
 
-    // offset 转换缓冲 (reused)
-    std::vector<int64_t> offset_ids_;
-
     // GPU 分类缓冲 (reused)
     int64_t* d_ids_ = nullptr;
     int32_t* d_cold_count_ = nullptr;
@@ -337,14 +308,10 @@ private:
 
     // cold 路径 (reused)
     std::vector<int64_t> cold_ids_;
-    std::vector<int64_t> cold_off_;
 
     // cold scatter scratch (reused, 混合模式)
     void* d_cold_staging_ = nullptr;
-    int32_t* d_cold_local_idx_ = nullptr;
-    int64_t* d_cold_dst_off_ = nullptr;
     size_t cold_scatter_cap_ = 0;
-    std::vector<int32_t> cold_local_seq_;
 };
 
 }  // namespace engram

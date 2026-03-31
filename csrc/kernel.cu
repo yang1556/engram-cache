@@ -10,7 +10,7 @@ namespace engram {
 // ============================================================
 __global__ void hot_gather_kernel(
     const uint8_t* __restrict__ src,
-    const int32_t* __restrict__ local_idx,
+    const int32_t* __restrict__ local_idx,  // NULL = sequential (tid)
     const int64_t* __restrict__ dst_off,
     size_t count, size_t row_bytes,
     uint8_t* __restrict__ output
@@ -18,7 +18,8 @@ __global__ void hot_gather_kernel(
     size_t tid = blockIdx.x * blockDim.x + threadIdx.x;
     if (tid >= count) return;
 
-    const uint8_t* s = src + static_cast<size_t>(local_idx[tid]) * row_bytes;
+    size_t src_idx = local_idx ? static_cast<size_t>(local_idx[tid]) : tid;
+    const uint8_t* s = src + src_idx * row_bytes;
     uint8_t* d = output + dst_off[tid];
 
     const uint4* s4 = reinterpret_cast<const uint4*>(s);
@@ -53,8 +54,9 @@ __device__ __forceinline__ size_t fibonacci_hash(int64_t key) {
 }
 
 __global__ void classify_and_gather_kernel(
-    const int64_t* __restrict__ ids,        // global row ids
+    const int64_t* __restrict__ ids,        // local row ids (before offset)
     size_t count,
+    int64_t layer_offset,                   // added to each id to get global row
     const uint64_t* __restrict__ bitmap,    // GPU bitmap
     size_t bitmap_size,                     // number of uint64 words
     const int64_t* __restrict__ ht_keys,    // GPU hash table keys
@@ -64,13 +66,13 @@ __global__ void classify_and_gather_kernel(
     size_t row_bytes,
     uint8_t* __restrict__ output,           // final output
     int32_t* __restrict__ cold_count,       // atomic counter for cold entries
-    int64_t* __restrict__ cold_ids_out,     // compact cold row ids
+    int64_t* __restrict__ cold_ids_out,     // compact cold row ids (global)
     int64_t* __restrict__ cold_byte_off_out // compact cold byte offsets in output
 ) {
     size_t tid = blockIdx.x * blockDim.x + threadIdx.x;
     if (tid >= count) return;
 
-    int64_t row = ids[tid];
+    int64_t row = ids[tid] + layer_offset;
 
     // bitmap pre-filter
     size_t word_idx = static_cast<size_t>(static_cast<uint64_t>(row) >> 6);
@@ -108,6 +110,7 @@ __global__ void classify_and_gather_kernel(
 
 void launch_classify_and_gather(
     const int64_t* ids, size_t count,
+    int64_t layer_offset,
     const uint64_t* bitmap, size_t bitmap_size,
     const int64_t* ht_keys, const int32_t* ht_vals, size_t ht_mask,
     const uint8_t* hot_data, size_t row_bytes,
@@ -120,7 +123,7 @@ void launch_classify_and_gather(
     constexpr int kBlockSize = 256;
     int grid = static_cast<int>((count + kBlockSize - 1) / kBlockSize);
     classify_and_gather_kernel<<<grid, kBlockSize, 0, stream>>>(
-        ids, count, bitmap, bitmap_size,
+        ids, count, layer_offset, bitmap, bitmap_size,
         ht_keys, ht_vals, ht_mask,
         hot_data, row_bytes, output,
         cold_count, cold_ids_out, cold_byte_off_out);

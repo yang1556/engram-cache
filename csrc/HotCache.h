@@ -21,6 +21,7 @@ void launch_hot_gather(const void* src, const int32_t* local_idx,
 
 void launch_classify_and_gather(
     const int64_t* ids, size_t count,
+    int64_t layer_offset,
     const uint64_t* bitmap, size_t bitmap_size,
     const int64_t* ht_keys, const int32_t* ht_vals, size_t ht_mask,
     const uint8_t* hot_data, size_t row_bytes,
@@ -123,6 +124,7 @@ public:
     // cold_flags: GPU 上的标记数组 (调用方分配)
     // cold_count: GPU 上的 atomic 计数器 (调用方分配并清零)
     void classify_gather(const int64_t* d_ids, size_t count,
+                         int64_t layer_offset,
                          uint8_t* output,
                          int32_t* d_cold_count,
                          int64_t* d_cold_ids_out,
@@ -130,7 +132,7 @@ public:
                          cudaStream_t stream) {
         if (count == 0 || !gpu_data_) return;
         engram::launch_classify_and_gather(
-            d_ids, count,
+            d_ids, count, layer_offset,
             d_bitmap_, bitmap_size_,
             d_ht_keys_, d_ht_vals_, ht_mask_,
             static_cast<const uint8_t*>(gpu_data_), row_bytes_,
