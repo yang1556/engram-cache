@@ -57,7 +57,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
              "Async prefetch for a layer into existing GPU tensor.")
         .def("wait",
              &EngramEmbeddingEngine::wait,
-             "Wait for last prefetch_async to complete.")
+             "Wait for all pending prefetch_async to complete.")
+        .def("wait_one",
+             &EngramEmbeddingEngine::wait_one,
+             "Wait for the next prefetch_async to complete (in submission order).")
         .def("get_layer_offset",
              &EngramEmbeddingEngine::get_layer_offset,
              py::arg("layer_id"),

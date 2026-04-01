@@ -49,9 +49,16 @@ public:
         table_.init(total_rows_, row_bytes_, 2 * 1024 * 1024, use_huge_pages);
         pool_ = std::make_unique<ThreadPool>(num_threads);
         transfer_.init(pinned_buf_mb * 1024 * 1024, device_id_);
+        dispatch_thread_ = std::thread(&EngramEmbeddingEngine::dispatch_loop, this);
     }
 
-    ~EngramEmbeddingEngine() { free_classify_buf(); free_cold_scatter(); }
+    ~EngramEmbeddingEngine() {
+        stop_dispatch_.store(true);
+        dispatch_cv_.notify_all();
+        if (dispatch_thread_.joinable()) dispatch_thread_.join();
+        free_classify_buf();
+        free_cold_scatter();
+    }
 
     // 按层加载 embedding 权重
     void load_table(int64_t layer_id, torch::Tensor data) {
@@ -102,6 +109,16 @@ public:
         TORCH_CHECK(layer_offsets_.count(lid), "unknown layer_id: ", layer_id);
         int64_t offset = static_cast<int64_t>(layer_offsets_[lid]);
 
+        // 确保无 prefetch 在飞（共享 GPU 缓冲）
+        wait();
+        // 重置计数器
+        {
+            std::lock_guard<std::mutex> lk(dispatch_mu_);
+            submitted_count_ = 0;
+            completed_count_ = 0;
+            waited_count_ = 0;
+        }
+
         int64_t num_tokens = hash_ids.size(0);
         int64_t total = num_tokens * num_heads_;
         auto* ids = hash_ids.data_ptr<int64_t>();
@@ -113,7 +130,7 @@ public:
         return output;
     }
 
-    // 按层异步预取
+    // 按层异步预取（真正异步，入队立即返回）
     void prefetch_async(int64_t layer_id, torch::Tensor hash_ids, torch::Tensor gpu_output) {
         TORCH_CHECK(hash_ids.is_cpu() && hash_ids.dtype() == torch::kInt64, "hash_ids: CPU int64");
         TORCH_CHECK(gpu_output.is_cuda() && gpu_output.dtype() == dtype_, "gpu_output: CUDA dtype mismatch");
@@ -125,10 +142,37 @@ public:
         int64_t total = hash_ids.numel();
         auto* ids = hash_ids.data_ptr<int64_t>();
 
-        do_gather(ids, total, offset, gpu_output.data_ptr());
+        PrefetchRequest req;
+        req.ids.assign(ids, ids + total);
+        req.total = total;
+        req.layer_offset = offset;
+        req.gpu_out = gpu_output.data_ptr();
+
+        {
+            std::lock_guard<std::mutex> lk(dispatch_mu_);
+            request_queue_.push(std::move(req));
+            submitted_count_++;
+        }
+        dispatch_cv_.notify_one();
     }
 
-    void wait() { transfer_.sync(); }
+    // 等待所有 pending prefetch 完成
+    void wait() {
+        std::unique_lock<std::mutex> lk(dispatch_mu_);
+        done_cv_.wait(lk, [this] {
+            return completed_count_ >= submitted_count_;
+        });
+    }
+
+    // 等待下一个 prefetch 完成（按提交顺序）
+    void wait_one() {
+        std::unique_lock<std::mutex> lk(dispatch_mu_);
+        int64_t target = waited_count_ + 1;
+        done_cv_.wait(lk, [this, target] {
+            return completed_count_ >= target;
+        });
+        waited_count_ = target;
+    }
 
     // 查询某层的 offset（构建全局 hot_row_ids 时需要）
     int64_t get_layer_offset(int64_t layer_id) {
@@ -284,6 +328,28 @@ private:
         cold_scatter_cap_ = 0;
     }
 
+    // 后台调度线程主循环（任务队列模式）
+    void dispatch_loop() {
+        while (true) {
+            PrefetchRequest req;
+            {
+                std::unique_lock<std::mutex> lk(dispatch_mu_);
+                dispatch_cv_.wait(lk, [this] {
+                    return !request_queue_.empty() || stop_dispatch_.load();
+                });
+                if (stop_dispatch_.load() && request_queue_.empty()) return;
+                req = std::move(request_queue_.front());
+                request_queue_.pop();
+            }
+            do_gather(req.ids.data(), req.total, req.layer_offset, req.gpu_out);
+            {
+                std::lock_guard<std::mutex> lk(dispatch_mu_);
+                completed_count_++;
+            }
+            done_cv_.notify_all();
+        }
+    }
+
 private:
     int64_t total_rows_, row_dim_, num_heads_;
     size_t row_bytes_;
@@ -312,6 +378,23 @@ private:
     // cold scatter scratch (reused, 混合模式)
     void* d_cold_staging_ = nullptr;
     size_t cold_scatter_cap_ = 0;
+
+    // 异步 prefetch 调度（任务队列模式）
+    struct PrefetchRequest {
+        std::vector<int64_t> ids;
+        int64_t total;
+        int64_t layer_offset;
+        void* gpu_out;
+    };
+    std::thread dispatch_thread_;
+    std::mutex dispatch_mu_;
+    std::condition_variable dispatch_cv_;
+    std::condition_variable done_cv_;
+    std::queue<PrefetchRequest> request_queue_;
+    int64_t submitted_count_ = 0;
+    int64_t completed_count_ = 0;
+    int64_t waited_count_ = 0;
+    std::atomic<bool> stop_dispatch_{false};
 };
 
 }  // namespace engram
