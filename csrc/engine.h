@@ -181,6 +181,79 @@ public:
         return static_cast<int64_t>(layer_offsets_[lid]);
     }
 
+    // Decode 快速路径：全 hot 时 1 次 sync，有 cold 时单线程处理
+    void gather_decode(int64_t layer_id, torch::Tensor hash_ids, torch::Tensor gpu_output) {
+        TORCH_CHECK(hash_ids.is_cpu() && hash_ids.dtype() == torch::kInt64, "hash_ids: CPU int64");
+        TORCH_CHECK(gpu_output.is_cuda() && gpu_output.dtype() == dtype_, "gpu_output: CUDA dtype mismatch");
+        TORCH_CHECK(hot_cache_.valid(), "gather_decode requires hot cache");
+
+        int lid = static_cast<int>(layer_id);
+        TORCH_CHECK(layer_offsets_.count(lid), "unknown layer_id: ", layer_id);
+        int64_t offset = static_cast<int64_t>(layer_offsets_[lid]);
+
+        // 确保无 prefetch 在飞
+        wait();
+        {
+            std::lock_guard<std::mutex> lk(dispatch_mu_);
+            submitted_count_ = 0;
+            completed_count_ = 0;
+            waited_count_ = 0;
+        }
+
+        int64_t total = hash_ids.numel();
+        auto* ids = hash_ids.data_ptr<int64_t>();
+        auto* gpu_out = static_cast<uint8_t*>(gpu_output.data_ptr());
+        cudaStream_t stream = transfer_.stream();
+
+        ensure_classify_buf(total);
+
+        // 上传 ids + classify + hot gather
+        cudaMemcpyAsync(d_ids_, ids, total * sizeof(int64_t),
+                        cudaMemcpyHostToDevice, stream);
+        cudaMemsetAsync(d_cold_count_, 0, sizeof(int32_t), stream);
+
+        hot_cache_.classify_gather(
+            d_ids_, total, offset,
+            gpu_out,
+            d_cold_count_, d_cold_ids_out_, d_cold_byte_off_out_,
+            stream);
+
+        // 下载 cold_count (4 bytes) + sync
+        int32_t cold_count = 0;
+        cudaMemcpyAsync(&cold_count, d_cold_count_,
+                        sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
+        cudaStreamSynchronize(stream);
+
+        hot_cache_.add_stats(total, total - cold_count);
+        if (cold_count == 0) return;  // 全 hot，1 次 sync 完成
+
+        // 有 cold miss：下载 cold_ids (仅 cold_count 条) + sync
+        cold_ids_.resize(cold_count);
+        cudaMemcpyAsync(cold_ids_.data(), d_cold_ids_out_,
+                        cold_count * sizeof(int64_t), cudaMemcpyDeviceToHost, stream);
+        cudaStreamSynchronize(stream);
+
+        // cold 行多时走多线程路径，少时单线程直接处理
+        constexpr int32_t kDecodeThreadThreshold = 1024;
+        if (cold_count > kDecodeThreadThreshold) {
+            do_cold_gather(gpu_out, stream, /*all_cold=*/false);
+        } else {
+            ensure_cold_scatter(cold_count);
+            auto* buf = static_cast<uint8_t*>(transfer_.buffer());
+            for (int32_t i = 0; i < cold_count; ++i)
+                std::memcpy(buf + i * row_bytes_,
+                            table_.row_ptr(static_cast<size_t>(cold_ids_[i])),
+                            row_bytes_);
+
+            cudaMemcpyAsync(d_cold_staging_, buf,
+                            cold_count * row_bytes_, cudaMemcpyHostToDevice, stream);
+            launch_hot_gather(d_cold_staging_, nullptr,
+                             d_cold_byte_off_out_, cold_count,
+                             row_bytes_, gpu_out, stream);
+        }
+        cudaStreamSynchronize(stream);
+    }
+
 private:
     void do_gather(const int64_t* ids, int64_t total, int64_t layer_offset, void* gpu_out) {
         bool has_hot = hot_cache_.valid();

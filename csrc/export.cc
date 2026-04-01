@@ -61,6 +61,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def("wait_one",
              &EngramEmbeddingEngine::wait_one,
              "Wait for the next prefetch_async to complete (in submission order).")
+        .def("gather_decode",
+             &EngramEmbeddingEngine::gather_decode,
+             py::arg("layer_id"),
+             py::arg("hash_ids"),
+             py::arg("gpu_output"),
+             "Decode fast path: 1 sync, no chunking. hash_ids: [num_tokens, num_heads] CPU int64.")
         .def("get_layer_offset",
              &EngramEmbeddingEngine::get_layer_offset,
              py::arg("layer_id"),

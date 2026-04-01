@@ -73,12 +73,20 @@ class EngramEmbeddingEngine:
         """
         ...
 
+    def gather_decode(self, layer_id: int, hash_ids: torch.Tensor, gpu_output: torch.Tensor) -> None:
+        """Decode fast path: 1 sync, no chunking. Requires hot cache."""
+        ...
+
     def prefetch_async(self, layer_id: int, hash_ids: torch.Tensor, gpu_output: torch.Tensor) -> None:
-        """Async prefetch for a layer into existing GPU tensor."""
+        """Async prefetch for a layer into existing GPU tensor. Queue-based, returns immediately."""
         ...
 
     def wait(self) -> None:
-        """Wait for last prefetch_async to complete."""
+        """Wait for all pending prefetch_async to complete."""
+        ...
+
+    def wait_one(self) -> None:
+        """Wait for the next prefetch_async to complete (in submission order)."""
         ...
 
     def get_layer_offset(self, layer_id: int) -> int:

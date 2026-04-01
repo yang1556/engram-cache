@@ -168,6 +168,26 @@ class EngramProvider:
         self._wait_all()
         return self._engine.gather(layer_id, hash_ids)
 
+    def gather_decode(self, layer_id: int, hash_ids: torch.Tensor) -> torch.Tensor:
+        """
+        Decode fast path: 1 sync, single-thread cold handling.
+
+        Optimized for small batch decode (1-256 tokens × num_heads).
+        Requires hot cache to be set up.
+
+        Args:
+            layer_id: Engram layer ID
+            hash_ids: [num_tokens, num_heads] CPU int64
+
+        Returns:
+            [num_tokens, num_heads, row_dim] CUDA tensor
+        """
+        self._wait_all()
+        num_tokens = hash_ids.size(0)
+        self._ensure_buffer(layer_id, num_tokens)
+        self._engine.gather_decode(layer_id, hash_ids, self._buffers[layer_id])
+        return self._buffers[layer_id]
+
     def _ensure_buffer(self, layer_id: int, num_tokens: int) -> None:
         """Allocate or resize per-layer GPU buffer."""
         cfg = self.config
